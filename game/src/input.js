@@ -43,11 +43,9 @@ export class Input {
     });
 
     canvas.addEventListener('mousemove', (event) => {
-      const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      this.mouse.x = (event.clientX - rect.left) * scaleX;
-      this.mouse.y = (event.clientY - rect.top) * scaleY;
+      const point = this.toCanvasPoint(event);
+      this.mouse.x = point.x;
+      this.mouse.y = point.y;
       this.mouse.inside = true;
     });
     canvas.addEventListener('mouseleave', () => {
@@ -55,16 +53,19 @@ export class Input {
     });
     canvas.addEventListener('mousedown', (event) => {
       if (!this.enabled) return;
-      const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      this.click = {
-        x: (event.clientX - rect.left) * scaleX,
-        y: (event.clientY - rect.top) * scaleY,
-        button: event.button,
-      };
+      const point = this.toCanvasPoint(event);
+      this.click = { x: point.x, y: point.y, button: event.button };
       this._noteGesture();
     });
+  }
+
+  /** A pointer event's position in canvas pixels. */
+  toCanvasPoint(event) {
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      x: (event.clientX - rect.left) * (this.canvas.width / rect.width),
+      y: (event.clientY - rect.top) * (this.canvas.height / rect.height),
+    };
   }
 
   _noteGesture() {
@@ -76,18 +77,17 @@ export class Input {
 
   /** Normalised movement vector from the held keys, or null when idle. */
   moveVector() {
-    let x = 0;
-    let y = 0;
+    const sum = { x: 0, y: 0 };
     for (const code of this.held) {
       const dir = MOVE_KEYS[code];
       if (dir) {
-        x += dir[0];
-        y += dir[1];
+        sum.x += dir[0];
+        sum.y += dir[1];
       }
     }
-    if (x === 0 && y === 0) return null;
-    const length = Math.hypot(x, y);
-    return { x: x / length, y: y / length };
+    if (sum.x === 0 && sum.y === 0) return null;
+    const length = Math.hypot(sum.x, sum.y);
+    return { x: sum.x / length, y: sum.y / length };
   }
 
   get sprint() {

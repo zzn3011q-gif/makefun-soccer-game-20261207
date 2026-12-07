@@ -29,14 +29,19 @@ const shot = shotFromUrl(window.location.href);
 // Test hook for play-testing: lets an automated check read the live match
 // state (phase, clock, score, ball) without touching the game itself.
 window.__neonMatch = match;
+
+/** A screenshot scene: arrange it, render once, and stop. The frame is
+ * the same on every load, so the screenshots are reproducible. */
+function renderShotScene(shotName) {
+  applyShot(match, shotName);
+  renderer.draw(match, input);
+  document.title = `Neon Strikers vs Pixel Rovers — ${shotName}`;
+}
+
 let frozen = false;
 if (shot) {
-  // A screenshot scene: arrange it, render once, and stop. The frame is
-  // the same on every load, so the screenshots are reproducible.
-  applyShot(match, shot);
-  renderer.draw(match, input);
+  renderShotScene(shot);
   frozen = true;
-  document.title = `Neon Strikers vs Pixel Rovers — ${shot}`;
 } else {
   document.title = 'Neon Strikers vs Pixel Rovers — a two-minute soccer match';
 }
@@ -46,35 +51,39 @@ function announce(text) {
   if (status) status.textContent = text;
 }
 
+/** Start a match from the title screen, with a whistle and an announcement. */
+function kickOff() {
+  sound.unlock();
+  match.startMatch();
+  sound.whistle(1);
+  announce('Kick off. Neon Strikers against Pixel Rovers.');
+}
+
+/** Start a fresh match after full time. */
+function restartMatch() {
+  match.startMatch();
+  sound.whistle(1);
+  announce('A new match begins.');
+}
+
+/** Mute or unmute, with an announcement. */
+function toggleSound() {
+  sound.unlock();
+  const muted = sound.toggleMute();
+  announce(muted ? 'Sound off.' : 'Sound on.');
+}
+
 let lastPhase = match.phase;
 let lastScore = match.scoreText();
 
 // Start and restart keys, handled here so the match owns its flow.
 window.addEventListener('keydown', (event) => {
-  if (event.code === 'Enter' && match.phase === PHASE.TITLE) {
-    sound.unlock();
-    match.startMatch();
-    sound.whistle(1);
-    announce('Kick off. Neon Strikers against Pixel Rovers.');
-  }
-  if (event.code === 'KeyR' && match.phase === PHASE.FULLTIME) {
-    match.startMatch();
-    sound.whistle(1);
-    announce('A new match begins.');
-  }
-  if (event.code === 'KeyM') {
-    sound.unlock();
-    const muted = sound.toggleMute();
-    announce(muted ? 'Sound off.' : 'Sound on.');
-  }
+  if (event.code === 'Enter' && match.phase === PHASE.TITLE) kickOff();
+  if (event.code === 'KeyR' && match.phase === PHASE.FULLTIME) restartMatch();
+  if (event.code === 'KeyM') toggleSound();
 });
 canvas.addEventListener('mousedown', () => {
-  if (match.phase === PHASE.TITLE) {
-    sound.unlock();
-    match.startMatch();
-    sound.whistle(1);
-    announce('Kick off. Neon Strikers against Pixel Rovers.');
-  }
+  if (match.phase === PHASE.TITLE) kickOff();
 });
 
 // Fixed-step loop: 120 steps a second, so the physics plays the same on
@@ -82,6 +91,17 @@ canvas.addEventListener('mousedown', () => {
 const STEP = 1 / 120;
 let accumulator = 0;
 let lastTime = performance.now();
+
+/** Announce phase and score changes, not every frame. */
+function announceChanges() {
+  if (match.phase !== lastPhase) {
+    lastPhase = match.phase;
+    if (match.phase === PHASE.GOAL) announce(`Goal! ${match.scoreText()}.`);
+    if (match.phase === PHASE.FULLTIME) announce(`Full time. ${match.scoreText()}.`);
+  }
+  const score = match.scoreText();
+  if (score !== lastScore) lastScore = score;
+}
 
 function frame(now) {
   if (frozen) return;
@@ -94,14 +114,7 @@ function frame(now) {
   }
   input.endFrame();
 
-  // Announce phase and score changes, not every frame.
-  if (match.phase !== lastPhase) {
-    lastPhase = match.phase;
-    if (match.phase === PHASE.GOAL) announce(`Goal! ${match.scoreText()}.`);
-    if (match.phase === PHASE.FULLTIME) announce(`Full time. ${match.scoreText()}.`);
-  }
-  const score = match.scoreText();
-  if (score !== lastScore) lastScore = score;
+  announceChanges();
 
   renderer.draw(match, input);
   requestAnimationFrame(frame);

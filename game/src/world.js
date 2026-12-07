@@ -212,22 +212,28 @@ export class Match {
     this.phaseTime = 0;
   }
 
+  /**
+   * Aim is decided by where the shooter is moving as they strike: hold up
+   * for the top corner, down for the bottom one. With no lean the corner
+   * is a free choice, and only a small scatter stays random. Returns -1
+   * for the top corner, 1 for the bottom.
+   */
+  aimCorner(player, input) {
+    if (input) {
+      const mv = input.moveVector();
+      if (mv && mv.y < -0.3) return -1;
+      if (mv && mv.y > 0.3) return 1;
+    }
+    if (player.vy > 60) return 1;
+    if (player.vy < -60) return -1;
+    return Math.random() < 0.5 ? -1 : 1;
+  }
+
   /** Shoot at the opponent's goal from the controlled player. */
   shoot(player, input) {
     const team = this.teamOf(player);
     const mouth = goalMouth();
-    // Aim is decided by where the shooter is moving as they strike: hold
-    // up for the top corner, down for the bottom one. With no lean the
-    // corner is a free choice, and only a small scatter stays random.
-    let leanDir = 0;
-    if (input) {
-      const mv = input.moveVector();
-      if (mv && mv.y < -0.3) leanDir = -1;
-      else if (mv && mv.y > 0.3) leanDir = 1;
-    }
-    if (leanDir === 0) {
-      leanDir = player.vy > 60 ? 1 : player.vy < -60 ? -1 : Math.random() < 0.5 ? -1 : 1;
-    }
+    const leanDir = this.aimCorner(player, input);
     if (player.team === 'home') {
       if (leanDir < 0) this.shotsTop++;
       else this.shotsBottom++;
@@ -244,41 +250,288 @@ export class Match {
     return true;
   }
 
-  /** Pass to the teammate best placed ahead of the passer. */
-  pass(player) {
+  /**
+   * Rate one teammate as a pass target: prefer a teammate ahead, in the
+   * direction of attack, and lead them slightly so the pass arrives at
+   * their feet. Returns null for a teammate out of passing range.
+   */
+  ratePassTarget(player, mate, attackDirection) {
+    const dx = mate.x - player.x;
+    const dy = mate.y - player.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 30 || dist > 520) return null;
+    const forward = dx * attackDirection;
+    return {
+      score: forward * 1.6 - Math.abs(dy) * 0.5 - dist * 0.2,
+      leadX: mate.x + mate.vx * 0.35,
+      leadY: mate.y + mate.vy * 0.35,
+      mate,
+    };
+  }
+
+  /**
+   * Pick the pass target: the best-placed teammate ahead, unless that
+   * receiver is marked — then take the safe sideways move instead of
+   * passing into the press.
+   */
+  choosePassTarget(player) {
     const team = this.teamOf(player);
     const options = [];
     for (const mate of this.players) {
       if (mate.team !== player.team || mate === player || mate.role === 'GK') continue;
-      const dx = mate.x - player.x;
-      const dy = mate.y - player.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist < 30 || dist > 520) continue;
-      // Prefer a teammate ahead, in the direction of attack.
-      const forward = dx * team.attackDirection;
-      const score = forward * 1.6 - Math.abs(dy) * 0.5 - dist * 0.2;
-      // Lead the receiver slightly so the pass arrives at their feet.
-      options.push({
-        score,
-        leadX: mate.x + mate.vx * 0.35,
-        leadY: mate.y + mate.vy * 0.35,
-        mate,
-      });
+      const rated = this.ratePassTarget(player, mate, team.attackDirection);
+      if (rated) options.push(rated);
     }
-    if (options.length === 0) return false;
+    if (options.length === 0) return null;
     options.sort((a, b) => b.score - a.score);
-    // A marked receiver is a trap: take the safe sideways move instead of
-    // passing into the press.
-    let best = options[0];
     for (const opt of options) {
-      if (this.nearestFoeDistance(opt.mate) >= 40) {
-        best = opt;
-        break;
-      }
+      if (this.nearestFoeDistance(opt.mate) >= 40) return opt;
     }
+    return options[0];
+  }
+
+  /** Pass to the teammate best placed ahead of the passer. */
+  pass(player) {
+    const best = this.choosePassTarget(player);
+    if (!best) return false;
     kickBall(this.ball, best.leadX - this.ball.x, best.leadY - this.ball.y, BALL.passSpeed);
     this.ball.lastTouch = player;
     return true;
+  }
+
+  /**
+   * Roll the ball one step: the carrier touches it forward while it is at
+   * their foot, then it rolls on its own physics. A sharp turn leaves the
+   * ball rolling on in the old direction for a beat; if it gets away from
+   * the carrier, it is loose. Returns true when a goal was scored.
+   */
+  stepBallPhase(dt, sound) {
+    const owner = this.ball.owner;
+    if (owner) touchDribble(this.ball, owner, dt);
+    const scorer = stepBall(this.ball, dt);
+    if (this.ball.bounced) sound.tick();
+    if (scorer) {
+      this.onGoal(scorer);
+      sound.cheer();
+      sound.whistle(1);
+      return true;
+    }
+    if (owner && distance(this.ball, owner) > PLAYER.radius + BALL.radius + 26) {
+      this.ball.owner = null;
+    }
+    return false;
+  }
+
+  /** Aftertouch: briefly after a shot, holding up or down bends the ball. */
+  applyAftertouch(dt, input) {
+    if (this.ball.aftertouch <= 0 || this.ball.owner) return;
+    this.ball.aftertouch -= dt;
+    const mv = input.moveVector();
+    if (!mv || Math.abs(mv.y) <= 0.3) return;
+    this.ball.vy += Math.sign(mv.y) * AFTERTOUCH.bend * dt;
+    const sp = Math.hypot(this.ball.vx, this.ball.vy);
+    if (sp > BALL.maxSpeed) {
+      this.ball.vx *= BALL.maxSpeed / sp;
+      this.ball.vy *= BALL.maxSpeed / sp;
+    }
+  }
+
+  /** Tick down every player's steal cooldown and the kickoff grace period. */
+  tickStealTimers(dt) {
+    for (const p of this.players) {
+      if (p.stealTimer > 0) p.stealTimer -= dt;
+    }
+    if (this.stealGrace > 0) this.stealGrace -= dt;
+  }
+
+  /**
+   * Steals: a defender touching the carrier's ball takes it, except
+   * during the grace period right after a kickoff.
+   */
+  resolveSteal(sound) {
+    const carrier = this.ball.owner;
+    if (!carrier || this.stealGrace > 0) return;
+    for (const p of this.players) {
+      if (p === carrier || p.team === carrier.team || p.stealTimer > 0) continue;
+      if (distance(p, this.ball) < PLAYER.radius + BALL.radius + 2) {
+        this.ball.owner = p;
+        this.ball.lastTouch = p;
+        carrier.stealTimer = PLAYER.stealCooldown;
+        sound.kick(0.5);
+        break;
+      }
+    }
+  }
+
+  /**
+   * One player meets a loose ball. A slow ball is trapped first time; a
+   * ball at 260 or faster is blocked: it bounces off the player at half
+   * speed, away from them, and the blocker cannot scoop it straight back
+   * up. Returns true when the player handled the ball.
+   */
+  claimOrBlockLooseBall(player, ballSpeed) {
+    const d = distance(player, this.ball);
+    if (d >= PLAYER.radius + BALL.radius) return false;
+    if (ballSpeed < BALL.trapSpeed) {
+      this.ball.owner = player;
+      this.ball.lastTouch = player;
+      return true;
+    }
+    const nx = (this.ball.x - player.x) / (d || 1);
+    const ny = (this.ball.y - player.y) / (d || 1);
+    const vn = this.ball.vx * nx + this.ball.vy * ny;
+    if (vn < 0) {
+      // Moving into the player: reflect off them at half speed.
+      this.ball.vx = (this.ball.vx - 2 * vn * nx) * 0.5;
+      this.ball.vy = (this.ball.vy - 2 * vn * ny) * 0.5;
+    } else {
+      this.ball.vx *= 0.5;
+      this.ball.vy *= 0.5;
+    }
+    player.stealTimer = 0.3;
+    return true;
+  }
+
+  /** A loose ball is claimed by the first player who reaches it. */
+  resolveLooseBall() {
+    const ballSpeed = Math.hypot(this.ball.vx, this.ball.vy);
+    for (const p of this.players) {
+      if (p.stealTimer > 0) continue;
+      if (this.claimOrBlockLooseBall(p, ballSpeed)) break;
+    }
+  }
+
+  /** Steals when the ball is carried, claims when it is loose. */
+  resolveBallPossession(dt, sound) {
+    this.tickStealTimers(dt);
+    if (this.ball.owner) this.resolveSteal(sound);
+    else this.resolveLooseBall();
+  }
+
+  /**
+   * A mouse click: near the ball it shoots at the clicked spot, otherwise
+   * it sets a run target for the controlled player.
+   */
+  handleClick(ctrl, input, sound) {
+    const click = input.consumeClick();
+    if (!click) return;
+    if (this.ball.owner === ctrl && distance(click, this.ball) > 90) {
+      kickBall(this.ball, click.x - this.ball.x, click.y - this.ball.y, BALL.shotSpeed);
+      this.ball.aftertouch = AFTERTOUCH.window;
+      this.ball.lastTouch = ctrl;
+      this.shotCount.home++;
+      sound.kick(1);
+      ctrl.target = null;
+    } else {
+      ctrl.target = { x: click.x, y: click.y };
+    }
+  }
+
+  /** Move the controlled player from keys, or toward a mouse target. */
+  moveControlled(ctrl, input, dt, sound) {
+    const move = input.moveVector();
+    let dir = move;
+    if (!dir && ctrl.target) {
+      const d = distance(ctrl, ctrl.target);
+      if (d < 12) ctrl.target = null;
+      else dir = { x: (ctrl.target.x - ctrl.x) / d, y: (ctrl.target.y - ctrl.y) / d };
+    }
+    ctrl.sprinting = stepPlayer(ctrl, dir, input.sprint, dt);
+    if (ctrl.sprinting && !this.wasSprinting) sound.wind();
+    this.wasSprinting = ctrl.sprinting;
+  }
+
+  /** Shoot or pass when the controlled player has the ball; swallow the keys otherwise. */
+  useBallActions(ctrl, input, sound) {
+    if (this.ball.owner !== ctrl) {
+      input.consume('Space');
+      input.consume('KeyX');
+      input.consume('KeyE');
+      return;
+    }
+    if (input.consume('Space')) {
+      this.shoot(ctrl, input);
+      sound.kick(1);
+    } else if (input.consume('KeyX') || input.consume('KeyE')) {
+      if (this.pass(ctrl)) sound.kick(0.7);
+    }
+  }
+
+  /**
+   * Control switches to whoever has the ball. When the ball is loose, the
+   * switch is checked on a timer and only when the new player is clearly
+   * closer, so it never flickers between two near players.
+   */
+  switchControlIfNeeded(ctrl, dt) {
+    if (this.ball.owner && this.ball.owner.team === 'home' && this.ball.owner !== ctrl) {
+      this.pickControlled();
+      return;
+    }
+    if (this.ball.owner) return;
+    this.controlTimer -= dt;
+    if (this.controlTimer > 0) return;
+    this.controlTimer = 0.5;
+    const nearest = this.nearestHomeOutfield();
+    if (nearest && nearest !== ctrl && distance(nearest, this.ball) < distance(ctrl, this.ball) - 30) {
+      if (this.controlled) this.controlled.target = null;
+      this.controlled = nearest;
+    }
+  }
+
+  /**
+   * In-play teaching, one line at a time and never a manual: pass the
+   * first time the carrier is pressed, sprint the first time the player
+   * chases a loose ball at full stamina. Every key works from kick-off;
+   * only the hints are staged.
+   */
+  maybeShowHints(ctrl, dt) {
+    if (this.hintTimer > 0) {
+      this.hintTimer -= dt;
+      if (this.hintTimer <= 0) this.hintText = null;
+    }
+    if (!this.hintPassShown && this.ball.owner === ctrl && this.nearestFoeDistance(ctrl) < 60) {
+      this.hintPassShown = true;
+      this.showHint('X — pass to a teammate');
+    }
+    if (
+      !this.hintSprintShown &&
+      !this.ball.owner &&
+      ctrl.stamina > 95 &&
+      distance(ctrl, this.ball) > 150
+    ) {
+      this.hintSprintShown = true;
+      this.showHint('SHIFT — sprint after the ball');
+    }
+  }
+
+  /** Human control: the controlled player follows keys or a mouse target. */
+  driveControlledPlayer(ctrl, input, dt, sound) {
+    this.handleClick(ctrl, input, sound);
+    this.moveControlled(ctrl, input, dt, sound);
+    this.useBallActions(ctrl, input, sound);
+    this.switchControlIfNeeded(ctrl, dt);
+    this.maybeShowHints(ctrl, dt);
+  }
+
+  /**
+   * Keepers claim a slow ball that reaches them. A fast ball cannot be
+   * caught: the keeper parries it back out instead.
+   */
+  resolveKeeperClaims(sound) {
+    const ballSpeed = Math.hypot(this.ball.vx, this.ball.vy);
+    for (const p of this.players) {
+      if (p.role !== 'GK') continue;
+      if (!this.ball.owner && distance(p, this.ball) < 30) {
+        if (ballSpeed < 500) {
+          this.ball.owner = p;
+          this.ball.lastTouch = p;
+        } else {
+          this.ball.vx = -this.ball.vx * 0.35;
+          this.ball.vy = this.ball.vy * 0.35 + (Math.random() - 0.5) * 160;
+          sound.kick(0.6);
+        }
+      }
+    }
   }
 
   /** Advance the match one fixed step. `input` drives the controlled player. */
@@ -313,187 +566,19 @@ export class Match {
       return;
     }
     this.updateAdaptation();
+    if (this.stepBallPhase(dt, sound)) return;
+    this.applyAftertouch(dt, input);
 
-    const owner = this.ball.owner;
-    // Dribbling is kick-ahead, not pinned: the ball always rolls on its own
-    // physics, and the carrier only touches it forward while it is at their
-    // foot. A sharp turn leaves the ball rolling on in the old direction
-    // for a beat; if it gets away from the carrier, it is loose.
-    if (owner) touchDribble(this.ball, owner, dt);
-    const scorer = stepBall(this.ball, dt);
-    if (this.ball.bounced) sound.tick();
-    if (scorer) {
-      this.onGoal(scorer);
-      sound.cheer();
-      sound.whistle(1);
-      return;
-    }
-    if (owner && distance(this.ball, owner) > PLAYER.radius + BALL.radius + 26) {
-      this.ball.owner = null;
-    }
-    // Aftertouch: briefly after a shot, holding up or down bends the ball.
-    if (this.ball.aftertouch > 0 && !this.ball.owner) {
-      this.ball.aftertouch -= dt;
-      const mv = input.moveVector();
-      if (mv && Math.abs(mv.y) > 0.3) {
-        this.ball.vy += Math.sign(mv.y) * AFTERTOUCH.bend * dt;
-        const sp = Math.hypot(this.ball.vx, this.ball.vy);
-        if (sp > BALL.maxSpeed) {
-          this.ball.vx *= BALL.maxSpeed / sp;
-          this.ball.vy *= BALL.maxSpeed / sp;
-        }
-      }
-    }
-
-    // Steals: a defender touching a loose carrier's ball takes it, except
-    // during the grace period right after a kickoff.
-    for (const p of this.players) {
-      if (p.stealTimer > 0) p.stealTimer -= dt;
-    }
-    if (this.stealGrace > 0) this.stealGrace -= dt;
-    const carrier = this.ball.owner;
-    if (carrier) {
-      if (this.stealGrace <= 0) {
-        for (const p of this.players) {
-          if (p === carrier || p.team === carrier.team || p.stealTimer > 0) continue;
-          if (distance(p, this.ball) < PLAYER.radius + BALL.radius + 2) {
-            this.ball.owner = p;
-            this.ball.lastTouch = p;
-            carrier.stealTimer = PLAYER.stealCooldown;
-            sound.kick(0.5);
-            break;
-          }
-        }
-      }
-    } else {
-      // A loose ball is claimed by the first player who reaches it — but
-      // only a slow ball is trapped first time. A ball at 260 or faster is
-      // blocked: it bounces off the player at half speed, away from them,
-      // and the blocker cannot scoop it straight back up.
-      const ballSpeed = Math.hypot(this.ball.vx, this.ball.vy);
-      for (const p of this.players) {
-        if (p.stealTimer > 0) continue;
-        const d = distance(p, this.ball);
-        if (d < PLAYER.radius + BALL.radius) {
-          if (ballSpeed < BALL.trapSpeed) {
-            this.ball.owner = p;
-            this.ball.lastTouch = p;
-          } else {
-            const nx = (this.ball.x - p.x) / (d || 1);
-            const ny = (this.ball.y - p.y) / (d || 1);
-            const vn = this.ball.vx * nx + this.ball.vy * ny;
-            if (vn < 0) {
-              // Moving into the player: reflect off them at half speed.
-              this.ball.vx = (this.ball.vx - 2 * vn * nx) * 0.5;
-              this.ball.vy = (this.ball.vy - 2 * vn * ny) * 0.5;
-            } else {
-              this.ball.vx *= 0.5;
-              this.ball.vy *= 0.5;
-            }
-            p.stealTimer = 0.3;
-          }
-          break;
-        }
-      }
-    }
+    // Steals when the ball is carried, claims when it is loose.
+    this.resolveBallPossession(dt, sound);
 
     // Human control: the controlled player follows keys or a mouse target.
     const ctrl = this.controlled;
-    if (ctrl) {
-      const move = input.moveVector();
-      const click = input.consumeClick();
-      if (click) {
-        // Clicking near the ball shoots at the clicked spot; otherwise run there.
-        if (this.ball.owner === ctrl && distance(click, this.ball) > 90) {
-          kickBall(this.ball, click.x - this.ball.x, click.y - this.ball.y, BALL.shotSpeed);
-          this.ball.aftertouch = AFTERTOUCH.window;
-          this.ball.lastTouch = ctrl;
-          this.shotCount.home++;
-          sound.kick(1);
-          ctrl.target = null;
-        } else {
-          ctrl.target = { x: click.x, y: click.y };
-        }
-      }
-      let dir = move;
-      if (!dir && ctrl.target) {
-        const d = distance(ctrl, ctrl.target);
-        if (d < 12) ctrl.target = null;
-        else dir = { x: (ctrl.target.x - ctrl.x) / d, y: (ctrl.target.y - ctrl.y) / d };
-      }
-      ctrl.sprinting = stepPlayer(ctrl, dir, input.sprint, dt);
-      if (ctrl.sprinting && !this.wasSprinting) sound.wind();
-      this.wasSprinting = ctrl.sprinting;
-      if (this.ball.owner === ctrl) {
-        if (input.consume('Space')) {
-          this.shoot(ctrl, input);
-          sound.kick(1);
-        } else if (input.consume('KeyX') || input.consume('KeyE')) {
-          if (this.pass(ctrl)) sound.kick(0.7);
-        }
-      } else {
-        input.consume('Space');
-        input.consume('KeyX');
-        input.consume('KeyE');
-      }
-      // Control switches to whoever has the ball. When the ball is loose,
-      // the switch is checked on a timer and only when the new player is
-      // clearly closer, so it never flickers between two near players.
-      if (this.ball.owner && this.ball.owner.team === 'home' && this.ball.owner !== ctrl) {
-        this.pickControlled();
-      } else if (!this.ball.owner) {
-        this.controlTimer -= dt;
-        if (this.controlTimer <= 0) {
-          this.controlTimer = 0.5;
-          const nearest = this.nearestHomeOutfield();
-          if (nearest && nearest !== ctrl && distance(nearest, this.ball) < distance(ctrl, this.ball) - 30) {
-            if (this.controlled) this.controlled.target = null;
-            this.controlled = nearest;
-          }
-        }
-      }
-      // In-play teaching, one line at a time and never a manual: pass the
-      // first time the carrier is pressed, sprint the first time the
-      // player chases a loose ball at full stamina. Every key works from
-      // kick-off; only the hints are staged.
-      if (this.hintTimer > 0) {
-        this.hintTimer -= dt;
-        if (this.hintTimer <= 0) this.hintText = null;
-      }
-      if (!this.hintPassShown && this.ball.owner === ctrl && this.nearestFoeDistance(ctrl) < 60) {
-        this.hintPassShown = true;
-        this.showHint('X — pass to a teammate');
-      }
-      if (
-        !this.hintSprintShown &&
-        !this.ball.owner &&
-        ctrl.stamina > 95 &&
-        distance(ctrl, this.ball) > 150
-      ) {
-        this.hintSprintShown = true;
-        this.showHint('SHIFT — sprint after the ball');
-      }
-    }
+    if (ctrl) this.driveControlledPlayer(ctrl, input, dt, sound);
 
     // Everyone else plays their part: AI for both teams, keeper included.
     runTeamAi(this, dt, sound);
-
-    // Keepers claim a slow ball that reaches them. A fast ball cannot be
-    // caught: the keeper parries it back out instead.
-    const ballSpeed = Math.hypot(this.ball.vx, this.ball.vy);
-    for (const p of this.players) {
-      if (p.role !== 'GK') continue;
-      if (!this.ball.owner && distance(p, this.ball) < 30) {
-        if (ballSpeed < 500) {
-          this.ball.owner = p;
-          this.ball.lastTouch = p;
-        } else {
-          this.ball.vx = -this.ball.vx * 0.35;
-          this.ball.vy = this.ball.vy * 0.35 + (Math.random() - 0.5) * 160;
-          sound.kick(0.6);
-        }
-      }
-    }
+    this.resolveKeeperClaims(sound);
   }
 
   /** Players drift back to their spots while the title or full-time shows. */

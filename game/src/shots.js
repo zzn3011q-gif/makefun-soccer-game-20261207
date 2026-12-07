@@ -15,8 +15,8 @@ export function shotFromUrl(url) {
   return ['kickoff', 'play', 'goal', 'fulltime'].includes(shot) ? shot : null;
 }
 
-function movePlayer(match, teamKey, role, x, y, facing = 0) {
-  const p = match.players.find((q) => q.team === teamKey && q.role === role);
+/** Place one player at a spot, facing a direction, at rest. */
+function placeAt(p, x, y, facing = 0) {
   if (!p) return null;
   p.x = x;
   p.y = y;
@@ -26,16 +26,136 @@ function movePlayer(match, teamKey, role, x, y, facing = 0) {
   return p;
 }
 
-function moveOutfield(match, teamKey, index, x, y, facing = 0) {
+/** Find a player by team and role. */
+function findByRole(match, teamKey, role) {
+  return match.players.find((q) => q.team === teamKey && q.role === role) ?? null;
+}
+
+/** Find the nth outfield player of a team, in formation order. */
+function findOutfield(match, teamKey, index) {
   const list = match.players.filter((q) => q.team === teamKey && q.role !== 'GK');
-  const p = list[index];
-  if (!p) return null;
-  p.x = x;
-  p.y = y;
-  p.facing = facing;
-  p.vx = 0;
-  p.vy = 0;
-  return p;
+  return list[index] ?? null;
+}
+
+/**
+ * Apply a placement table: each entry names a team and either an outfield
+ * index or a role, plus a spot — absolute `x, y`, or offsets `dx, dy`
+ * from the centre spot — and a facing. Named entries are returned by name.
+ */
+function applyPlacements(match, table, cx, cy) {
+  const named = {};
+  for (const entry of table) {
+    const p = entry.role
+      ? findByRole(match, entry.team, entry.role)
+      : findOutfield(match, entry.team, entry.index);
+    const x = entry.x ?? cx + entry.dx;
+    const y = entry.y ?? cy + entry.dy;
+    placeAt(p, x, y, entry.facing ?? 0);
+    if (entry.name && p) named[entry.name] = p;
+  }
+  return named;
+}
+
+function sceneKickoff(match) {
+  match.startMatch();
+  match.phase = PHASE.KICKOFF;
+  match.phaseTime = 0.4;
+  match.clock = 120;
+}
+
+function scenePlay(match) {
+  const cx = PITCH.x + PITCH.width / 2;
+  const cy = PITCH.y + PITCH.height / 2;
+  const left = PITCH.x;
+  const right = PITCH.x + PITCH.width;
+  match.startMatch();
+  match.phase = PHASE.PLAY;
+  match.clock = 83; // 01:23 left, mid-match
+  match.score = { home: 1, away: 0 };
+  match.events.push('GOAL! Neon Strikers score — 1–0.');
+  // A diagonal run, not a standoff: the home forward carries the ball
+  // up the left channel while the midfielder cuts diagonally into space
+  // ahead of him and a Rover presses from behind.
+  const { striker, runner } = applyPlacements(match, [
+    { team: 'home', index: 3, dx: -90, dy: 55, facing: 0.4, name: 'striker' },
+    { team: 'home', index: 2, dx: 80, dy: -70, facing: 0.5, name: 'runner' },
+    { team: 'away', index: 2, dx: -150, dy: 90, facing: 0.1 },
+    { team: 'home', index: 3, dx: -260, dy: -40, facing: 0.2 },
+    { team: 'away', index: 1, dx: 210, dy: -80, facing: Math.PI },
+    { team: 'home', index: 0, dx: -330, dy: 80, facing: 0.1 },
+    { team: 'away', index: 3, dx: 300, dy: 60, facing: Math.PI + 0.2 },
+    { team: 'home', role: 'GK', x: left + 30, y: cy, facing: 0 },
+    { team: 'away', role: 'GK', x: right - 30, y: cy, facing: Math.PI },
+  ], cx, cy);
+  match.ball.owner = striker;
+  match.ball.x = cx - 70;
+  match.ball.y = cy + 47;
+  match.ball.vx = 165;
+  match.ball.vy = -40;
+  if (runner) {
+    runner.runX = cx + 200;
+    runner.runY = cy - 110;
+    runner.runTimer = 2.0;
+  }
+  match.controlled = striker;
+  if (striker) striker.stamina = 68;
+}
+
+function sceneGoal(match) {
+  const cx = PITCH.x + PITCH.width / 2;
+  const cy = PITCH.y + PITCH.height / 2;
+  const left = PITCH.x;
+  const right = PITCH.x + PITCH.width;
+  match.startMatch();
+  match.phase = PHASE.GOAL;
+  match.phaseTime = 1.1;
+  match.clock = 47; // 00:47 left
+  match.score = { home: 2, away: 1 };
+  match.lastScorer = 'home';
+  const { scorer } = applyPlacements(match, [
+    { team: 'home', index: 3, x: right - 170, y: cy - 30, facing: 0, name: 'scorer' },
+    { team: 'home', index: 2, x: right - 260, y: cy + 60, facing: -0.4 },
+    { team: 'home', index: 1, x: right - 330, y: cy - 90, facing: -0.2 },
+    { team: 'away', index: 2, x: right - 240, y: cy - 70, facing: Math.PI },
+    { team: 'away', index: 3, x: right - 300, y: cy + 90, facing: Math.PI + 0.3 },
+    { team: 'away', role: 'GK', x: right - 40, y: cy + 52, facing: Math.PI },
+    { team: 'home', role: 'GK', x: left + 30, y: cy, facing: 0 },
+  ], cx, cy);
+  match.goalScorerName = scorer ? scorer.name : 'Neon Strikers';
+  match.ball.owner = null;
+  match.ball.x = right - 8;
+  match.ball.y = cy + 12;
+  match.ball.vx = 120;
+  match.ball.vy = 40;
+  match.events.push('GOAL! Neon Strikers score — 2–1.');
+  match.controlled = scorer;
+}
+
+function sceneFulltime(match) {
+  const cx = PITCH.x + PITCH.width / 2;
+  const cy = PITCH.y + PITCH.height / 2;
+  const left = PITCH.x;
+  const right = PITCH.x + PITCH.width;
+  match.startMatch();
+  match.phase = PHASE.FULLTIME;
+  match.phaseTime = 0.5;
+  match.clock = 0;
+  match.score = { home: 3, away: 2 };
+  match.shotCount = { home: 9, away: 7 };
+  match.events.push('Full time! Neon Strikers win 3–2.');
+  match.ball.owner = null;
+  match.ball.x = cx;
+  match.ball.y = cy;
+  match.ball.vx = 0;
+  match.ball.vy = 0;
+  applyPlacements(match, [
+    { team: 'home', index: 3, dx: -120, dy: -40, facing: 0.5 },
+    { team: 'home', index: 2, dx: -200, dy: 60, facing: 0.3 },
+    { team: 'away', index: 2, dx: 180, dy: -50, facing: Math.PI },
+    { team: 'away', index: 3, dx: 240, dy: 70, facing: Math.PI - 0.4 },
+    { team: 'home', role: 'GK', x: left + 30, y: cy, facing: 0 },
+    { team: 'away', role: 'GK', x: right - 30, y: cy, facing: Math.PI },
+  ], cx, cy);
 }
 
 /**
@@ -44,96 +164,8 @@ function moveOutfield(match, teamKey, index, x, y, facing = 0) {
  * stops advancing the clock, so the shot is the same every time.
  */
 export function applyShot(match, shot) {
-  const cx = PITCH.x + PITCH.width / 2;
-  const cy = PITCH.y + PITCH.height / 2;
-  const left = PITCH.x;
-  const right = PITCH.x + PITCH.width;
-
-  if (shot === 'kickoff') {
-    match.startMatch();
-    match.phase = PHASE.KICKOFF;
-    match.phaseTime = 0.4;
-    match.clock = 120;
-    return;
-  }
-
-  if (shot === 'play') {
-    match.startMatch();
-    match.phase = PHASE.PLAY;
-    match.clock = 83; // 01:23 left, mid-match
-    match.score = { home: 1, away: 0 };
-    match.events.push('GOAL! Neon Strikers score — 1–0.');
-    // A diagonal run, not a standoff: the home forward carries the ball
-    // up the left channel while the midfielder cuts diagonally into space
-    // ahead of him and a Rover presses from behind.
-    const striker = moveOutfield(match, 'home', 3, cx - 90, cy + 55, 0.4);
-    match.ball.owner = striker;
-    match.ball.x = cx - 70;
-    match.ball.y = cy + 47;
-    match.ball.vx = 165;
-    match.ball.vy = -40;
-    const runner = moveOutfield(match, 'home', 2, cx + 80, cy - 70, 0.5);
-    if (runner) {
-      runner.runX = cx + 200;
-      runner.runY = cy - 110;
-      runner.runTimer = 2.0;
-    }
-    moveOutfield(match, 'away', 2, cx - 150, cy + 90, 0.1);
-    moveOutfield(match, 'home', 3, cx - 260, cy - 40, 0.2);
-    moveOutfield(match, 'away', 1, cx + 210, cy - 80, Math.PI);
-    moveOutfield(match, 'home', 0, cx - 330, cy + 80, 0.1);
-    moveOutfield(match, 'away', 3, cx + 300, cy + 60, Math.PI + 0.2);
-    movePlayer(match, 'home', 'GK', left + 30, cy, 0);
-    movePlayer(match, 'away', 'GK', right - 30, cy, Math.PI);
-    match.controlled = striker;
-    if (striker) striker.stamina = 68;
-    return;
-  }
-
-  if (shot === 'goal') {
-    match.startMatch();
-    match.phase = PHASE.GOAL;
-    match.phaseTime = 1.1;
-    match.clock = 47; // 00:47 left
-    match.score = { home: 2, away: 1 };
-    match.lastScorer = 'home';
-    const scorer = moveOutfield(match, 'home', 3, right - 170, cy - 30, 0);
-    match.goalScorerName = scorer ? scorer.name : 'Neon Strikers';
-    match.ball.owner = null;
-    match.ball.x = right - 8;
-    match.ball.y = cy + 12;
-    match.ball.vx = 120;
-    match.ball.vy = 40;
-    match.events.push('GOAL! Neon Strikers score — 2–1.');
-    moveOutfield(match, 'home', 2, right - 260, cy + 60, -0.4);
-    moveOutfield(match, 'home', 1, right - 330, cy - 90, -0.2);
-    moveOutfield(match, 'away', 2, right - 240, cy - 70, Math.PI);
-    moveOutfield(match, 'away', 3, right - 300, cy + 90, Math.PI + 0.3);
-    movePlayer(match, 'away', 'GK', right - 40, cy + 52, Math.PI);
-    movePlayer(match, 'home', 'GK', left + 30, cy, 0);
-    match.controlled = scorer;
-    return;
-  }
-
-  if (shot === 'fulltime') {
-    match.startMatch();
-    match.phase = PHASE.FULLTIME;
-    match.phaseTime = 0.5;
-    match.clock = 0;
-    match.score = { home: 3, away: 2 };
-    match.shotCount = { home: 9, away: 7 };
-    match.events.push('Full time! Neon Strikers win 3–2.');
-    match.ball.owner = null;
-    match.ball.x = cx;
-    match.ball.y = cy;
-    match.ball.vx = 0;
-    match.ball.vy = 0;
-    moveOutfield(match, 'home', 3, cx - 120, cy - 40, 0.5);
-    moveOutfield(match, 'home', 2, cx - 200, cy + 60, 0.3);
-    moveOutfield(match, 'away', 2, cx + 180, cy - 50, Math.PI);
-    moveOutfield(match, 'away', 3, cx + 240, cy + 70, Math.PI - 0.4);
-    movePlayer(match, 'home', 'GK', left + 30, cy, 0);
-    movePlayer(match, 'away', 'GK', right - 30, cy, Math.PI);
-    return;
-  }
+  if (shot === 'kickoff') sceneKickoff(match);
+  else if (shot === 'play') scenePlay(match);
+  else if (shot === 'goal') sceneGoal(match);
+  else if (shot === 'fulltime') sceneFulltime(match);
 }

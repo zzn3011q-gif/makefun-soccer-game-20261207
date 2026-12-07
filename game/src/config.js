@@ -33,7 +33,25 @@ export const MATCH_SECONDS = 120;
 // system): Neon press high and shoot early; Rovers sit deeper, pass early
 // and counter. Tendency only tunes pressing distance, shoot range, how soon
 // the carrier passes under pressure and how far the shape pushes up.
-export const HOME_TEAM = {
+/**
+ * Build a team record from its spec. The tendency is copied, so each side
+ * owns its own tactical parameters.
+ */
+function defineTeam(spec) {
+  return {
+    key: spec.key,
+    name: spec.name,
+    short: spec.short,
+    shirt: spec.shirt,
+    shorts: spec.shorts,
+    socks: spec.socks,
+    trim: spec.trim,
+    attackDirection: spec.attackDirection,
+    tendency: { ...spec.tendency },
+  };
+}
+
+export const HOME_TEAM = defineTeam({
   key: 'home',
   name: 'Neon Strikers',
   short: 'NEO',
@@ -43,9 +61,9 @@ export const HOME_TEAM = {
   trim: '#eaffea',
   attackDirection: 1, // attacks the right-hand goal
   tendency: { pressDist: 70, shootDist: 300, passAt: 60, pushUp: 110 },
-};
+});
 
-export const AWAY_TEAM = {
+export const AWAY_TEAM = defineTeam({
   key: 'away',
   name: 'Pixel Rovers',
   short: 'PIX',
@@ -55,7 +73,7 @@ export const AWAY_TEAM = {
   trim: '#ffe9e4',
   attackDirection: -1, // attacks the left-hand goal
   tendency: { pressDist: 45, shootDist: 250, passAt: 90, pushUp: 55 },
-};
+});
 
 // Player physics, in pixels per second unless noted.
 export const PLAYER = {
